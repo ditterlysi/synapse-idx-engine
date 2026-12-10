@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+import httpx
+
 from .config import Settings
 from .daily_guardrails import DailyPolicy, DailyRunBudget
 from .extractors import ExtractionResult, extract_document
@@ -66,6 +68,25 @@ def _is_ai_run_deadline_error(error: Exception) -> bool:
     return bool(getattr(error, "run_deadline_exceeded", False))
 
 
+def _record_analysis_error(stats: SourcePublishStats, external_id: str, exc: Exception) -> None:
+    """Keep the existing error line and additionally tag connection failures."""
+    message = f"{external_id}: {_truncate(str(exc) or type(exc).__name__, 700)}"
+    stats.errors.append(message)
+    transient = isinstance(
+        exc,
+        (
+            httpx.RemoteProtocolError,
+            httpx.ConnectError,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.CloseError,
+            httpx.ReadTimeout,
+        ),
+    )
+    if transient:
+        stats.transient_errors.append(message)
+
+
 def _chunks(values: list[Any], size: int):
     for index in range(0, len(values), size):
         yield values[index : index + size]
@@ -115,6 +136,9 @@ class SourcePublishStats:
     ai_rate_limit_deferred: int = 0
     ai_run_deadline_deferred: int = 0
     errors: list[str] = field(default_factory=list)
+    # Subset of `errors` caused by a dropped connection rather than bad data.
+    # Reports read both lists; nothing downstream branches on this field.
+    transient_errors: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -408,9 +432,7 @@ class SourceIngestionRunner:
                             )
                         except Exception as exc:
                             stats.partial_disclosures += 1
-                            stats.errors.append(
-                                f"{disclosure.external_id}: {_truncate(str(exc) or type(exc).__name__, 700)}"
-                            )
+                            _record_analysis_error(stats, disclosure.external_id, exc)
                             try:
                                 client.update_processing_status(
                                     disclosure_id,
@@ -542,9 +564,7 @@ class SourceIngestionRunner:
                         elif _is_ai_rate_limit_error(exc):
                             ai_rate_limited = True
                         stats.partial_disclosures += 1
-                        stats.errors.append(
-                            f"{disclosure.external_id}: {_truncate(str(exc) or type(exc).__name__, 700)}"
-                        )
+                        _record_analysis_error(stats, disclosure.external_id, exc)
                         try:
                             client.update_processing_status(
                                 disclosure_id,

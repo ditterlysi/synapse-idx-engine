@@ -166,6 +166,7 @@ def _build_manual_import_report(result) -> dict[str, object]:
             "documentsAnalyzed": result.publish.documents_analyzed,
             "analysesCompleted": result.publish.analyses_completed,
             "partialDisclosures": result.publish.partial_disclosures,
+            "transientErrors": len(getattr(result.publish, "transient_errors", None) or []),
             "errors": result.publish.errors,
         },
         "budget": result.budget,

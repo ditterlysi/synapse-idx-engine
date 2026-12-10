@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from idx_digest.config import Settings
@@ -205,11 +206,18 @@ def _window(tmp_path, *, source_url: str | None = None, complete: bool = False) 
     )
 
 
-def _runner(settings, source, *, allow_coverage_commit=False, summarizer_factory=FakeSummarizer):
+def _runner(
+    settings,
+    source,
+    *,
+    allow_coverage_commit=False,
+    summarizer_factory=FakeSummarizer,
+    client_factory=FakeClient,
+):
     return SourceIngestionRunner(
         settings,
         source,
-        client_factory=FakeClient,
+        client_factory=client_factory,
         summarizer_factory=summarizer_factory,
         extractor=_extractor,
         allow_coverage_commit=allow_coverage_commit,
@@ -441,3 +449,49 @@ def test_ai_run_deadline_defers_remaining_disclosures(tmp_path) -> None:
     assert FakeRunDeadlineSummarizer.announcement_calls == 1
     assert client.final_run_status == "PARTIAL"
     assert client.final_error_code == "AI_RUN_DEADLINE"
+
+
+def _raising_client(error: Exception):
+    class RaisingClient(FakeClient):
+        def commit_analysis(self, disclosure_id, request, **_kwargs):
+            raise error
+
+    return RaisingClient
+
+
+def test_connection_drop_is_reported_as_transient_and_error(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    source = FakeSource(_window(tmp_path))
+
+    result = _runner(
+        settings,
+        source,
+        client_factory=_raising_client(httpx.ConnectError("synthetic connection reset")),
+    ).run_window(
+        start_at=source.result.requested_start,
+        end_at=source.result.requested_end,
+    )
+
+    assert len(result.publish.transient_errors) == 1
+    assert result.publish.transient_errors[0].startswith("manual-example-1: ")
+    assert result.publish.transient_errors == result.publish.errors
+    assert result.processing_ok is False
+    assert result.publish.partial_disclosures == 1
+
+
+def test_schema_error_is_not_reported_as_transient(tmp_path) -> None:
+    settings = _settings(tmp_path)
+    source = FakeSource(_window(tmp_path))
+
+    result = _runner(
+        settings,
+        source,
+        client_factory=_raising_client(ValueError("synthetic schema rejection")),
+    ).run_window(
+        start_at=source.result.requested_start,
+        end_at=source.result.requested_end,
+    )
+
+    assert result.publish.transient_errors == []
+    assert len(result.publish.errors) >= 1
+    assert result.publish.partial_disclosures == 1

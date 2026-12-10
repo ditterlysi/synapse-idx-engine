@@ -53,6 +53,18 @@ class SynapseClientConfigurationError(ValueError):
     pass
 
 
+# Failures raised before any response bytes arrive: the request never reached a
+# handler, or the connection died mid-exchange. Retrying these cannot duplicate a
+# write that the server already completed.
+_CONNECTION_DROP_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ConnectError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.CloseError,
+)
+
+
 class SynapseClient:
     """Narrow engine-to-Synapse client.
 
@@ -102,13 +114,17 @@ class SynapseClient:
         payload: dict[str, object],
         *,
         retry_transport: bool = False,
+        retry_on_disconnect: bool = False,
     ) -> dict[str, object]:
-        attempts = 2 if retry_transport else 1
+        attempts = 2 if (retry_transport or retry_on_disconnect) else 1
         for attempt in range(attempts):
             try:
                 response = self._client.request(method, path, json=payload)
-            except httpx.TransportError:
-                if attempt + 1 >= attempts:
+            except httpx.TransportError as exc:
+                retryable = retry_transport or (
+                    retry_on_disconnect and isinstance(exc, _CONNECTION_DROP_ERRORS)
+                )
+                if attempt + 1 >= attempts or not retryable:
                     raise
                 continue
             response.raise_for_status()
@@ -181,8 +197,11 @@ class SynapseClient:
         *,
         run_id: str | None = None,
     ) -> CommitAnalysisResponse:
-        # Analysis commits are not retried here because a read timeout can occur
-        # after the server has already persisted a new analysis row.
+        # Safe to retry once when the connection dies before the response: the
+        # commit_idx_disclosure_analysis RPC dedupes on disclosure_id, model,
+        # prompt_version, schema_version and input_hash, so a replay returns the
+        # same analysis_id instead of creating a second row. Timeouts and HTTP
+        # errors are still raised so the caller can classify them.
         payload = self._payload(request)
         if run_id is not None:
             payload["runId"] = run_id
@@ -190,6 +209,7 @@ class SynapseClient:
             "POST",
             f"/api/internal/idx/disclosures/{disclosure_id}/analysis",
             payload,
+            retry_on_disconnect=True,
         )
         return CommitAnalysisResponse.model_validate(data)
 
