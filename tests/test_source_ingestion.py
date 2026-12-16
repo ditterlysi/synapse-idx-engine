@@ -495,3 +495,101 @@ def test_schema_error_is_not_reported_as_transient(tmp_path) -> None:
     assert result.publish.transient_errors == []
     assert len(result.publish.errors) >= 1
     assert result.publish.partial_disclosures == 1
+
+
+class _MetadataOnlySummarizer(FakeSummarizer):
+    """Jalur B summarizer: announcement-level AI call that accepts no documents."""
+
+    def __init__(self, settings: Settings):
+        super().__init__(settings)
+        self.announcements: list[dict] = []
+
+    def summarize_announcement(self, *, announcement, documents, stream=False):
+        self.announcements.append({"announcement": announcement, "documents": documents})
+        return _summary(announcement)
+
+
+def _no_extract(*_args):
+    raise AssertionError("metadata-only AI path must not extract attachments")
+
+
+def _metadata_only_window() -> SourceWindowResult:
+    start = datetime.fromisoformat("2026-08-21T09:00:00+07:00")
+    end = datetime.fromisoformat("2026-08-21T11:00:00+07:00")
+    disclosure = SourceDisclosure(
+        external_id="manual-example-1",
+        ticker="BBRI",
+        announced_at=datetime.fromisoformat("2026-08-21T10:00:00+07:00"),
+        title="Rencana belanja modal dan ekspansi",
+        subject="Ekspansi",
+        disclosure_type="MATERIAL_INFORMATION",
+        source_url="https://example.com/disclosures/manual-example-1",
+        attachments=(
+            SourceAttachment(
+                filename="disclosure.txt",
+                source_url="https://example.com/disclosures/manual-example-1",
+                content_type="text/plain",
+            ),
+        ),
+    )
+    return SourceWindowResult(
+        source_id="manual-manifest",
+        requested_start=start,
+        requested_end=end,
+        disclosures=(disclosure,),
+        complete=False,
+        coverage_start=None,
+        coverage_end=None,
+        diagnostics={"metadataOnly": True},
+    )
+
+
+def test_metadata_only_ai_path_commits_announcement_without_attachments(tmp_path) -> None:
+    """Jalur B: AI on, attachments listed (local_path=None) but never touched.
+
+    One announcement-level AI call, no download/extract/file upsert, no AI-document
+    budget consumed, commit with runtime provenance, and no PARTIAL status.
+    """
+    settings = _settings(tmp_path).model_copy(
+        update={"openrouter_model": "model-a", "openrouter_provider": "provider-a"}
+    )
+    source = FakeSource(_metadata_only_window())
+
+    result = SourceIngestionRunner(
+        settings,
+        source,
+        client_factory=FakeClient,
+        summarizer_factory=_MetadataOnlySummarizer,
+        extractor=_no_extract,
+        require_external_id_prefix="manual-",
+        metadata_only=True,
+    ).run_window(
+        start_at=source.result.requested_start,
+        end_at=source.result.requested_end,
+    )
+    client = FakeClient.latest
+    summarizer = FakeSummarizer.latest
+
+    assert result.processing_ok is True
+    assert result.publish.partial_disclosures == 0
+    assert result.publish.analyses_completed == 1
+    assert result.publish.attachments_staged == 0
+    assert result.publish.files_extracted == 0
+    assert result.publish.documents_analyzed == 0
+    assert result.publish.files_published == 0
+    assert result.budget == {"source_requests": 0, "attachments": 0, "download_bytes": 0, "ai_documents": 0}
+
+    statuses = [status for name, status in client.calls if name == "status"]
+    assert statuses == ["EXTRACTING", "ANALYZING"]
+    assert not any(name == "upsert_files" for name, _payload in client.calls)
+
+    commits = [payload for name, payload in client.calls if name == "analysis"]
+    assert len(commits) == 1
+    assert commits[0].provider == "provider-a"
+    assert commits[0].model == "model-a"
+
+    assert isinstance(summarizer, _MetadataOnlySummarizer)
+    assert summarizer.documents == []
+    assert len(summarizer.announcements) == 1
+    assert summarizer.announcements[0]["documents"] == []
+    assert summarizer.announcements[0]["announcement"]["id2"] == "manual-example-1"

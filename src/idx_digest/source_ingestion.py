@@ -158,8 +158,10 @@ class SourceIngestionRunner:
     """Publish normalized disclosures without coupling to a website collector.
 
     The current implementation requires attachments to be staged locally by the
-    source adapter. It reuses the existing extraction, announcement-v3 analysis,
-    compatibility mapper, and narrow Synapse Internal API client.
+    source adapter, except in rules_only mode (title rules) and metadata_only mode
+    (announcement-level AI without attachments). It reuses the existing
+    extraction, announcement-v3 analysis, compatibility mapper, and narrow
+    Synapse Internal API client.
     """
 
     def __init__(
@@ -174,6 +176,7 @@ class SourceIngestionRunner:
         allow_coverage_commit: bool = False,
         require_external_id_prefix: str | None = None,
         rules_only: bool = False,
+        metadata_only: bool = False,
         relevance: Callable[[str], dict[str, bool]] | None = None,
     ) -> None:
         self.settings = settings
@@ -185,6 +188,7 @@ class SourceIngestionRunner:
         self.allow_coverage_commit = allow_coverage_commit
         self.require_external_id_prefix = require_external_id_prefix
         self.rules_only = rules_only
+        self.metadata_only = metadata_only
         self.relevance = relevance
 
     def _validate_disclosure(self, disclosure: SourceDisclosure) -> None:
@@ -196,7 +200,7 @@ class SourceIngestionRunner:
             )
         _http_url(disclosure.source_url)
         for attachment in disclosure.attachments:
-            if attachment.local_path is None and not self.rules_only:
+            if attachment.local_path is None and not (self.rules_only or self.metadata_only):
                 raise SourceContractError(
                     f"{disclosure.external_id}: current source-neutral runner requires staged local attachments"
                 )
@@ -497,7 +501,7 @@ class SourceIngestionRunner:
                         continue
                     try:
                         if not self.rules_only:
-                            if not disclosure.attachments:
+                            if not disclosure.attachments and not self.metadata_only:
                                 raise SourceContractError("source disclosure has no staged attachments")
 
                         client.update_processing_status(
@@ -509,7 +513,14 @@ class SourceIngestionRunner:
                         documents: list[dict[str, Any]] = []
                         file_items: list[DisclosureFileUpsertItem] = []
                         attachment_hashes: list[str] = []
-                        for attachment in disclosure.attachments:
+                        # Jalur B (metadata_only + AI): attachments are never
+                        # downloaded/extracted/published; the announcement is
+                        # summarized from title/metadata only. summarize_announcement
+                        # is used because ANNOUNCEMENT_SCHEMA accepts an empty
+                        # source_files list, while summarize_routine_announcement
+                        # needs a triage dict this path does not have.
+                        attachments = [] if self.metadata_only else disclosure.attachments
+                        for attachment in attachments:
                             document, file_item, digest = self._process_attachment(
                                 settings=runtime_settings,
                                 budget=budget,

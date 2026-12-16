@@ -34,8 +34,16 @@ class Settings(BaseSettings):
     openrouter_provider: str = "deepinfra"
     openrouter_allow_fallbacks: bool = False
     openrouter_require_parameters: bool = True
+    # Send "reasoning": {"enabled": false} on non-streaming requests. Measured
+    # against AppSheetRouter both settings return HTTP 200 and reasoning still
+    # runs, so this is a token-efficiency knob, not a hard requirement. See
+    # .env.example for the token comparison. Default true keeps prior behavior.
+    openrouter_send_reasoning_disabled: bool = True
     openrouter_http_referer: str = ""
     openrouter_app_title: str = "Synapse IDX Engine"
+    # Optional fallback model on the same OpenRouter provider/host. Comma-separated;
+    # only the first entry is used. Blank keeps single-model behavior.
+    ai_fallback_models: str = ""
 
     idx_base_url: str = "https://www.idx.id"
     idx_page_size: int = Field(default=50, ge=1, le=200)
@@ -130,6 +138,11 @@ class Settings(BaseSettings):
             self.cloudflare_ai_account_id.strip()
             and self.cloudflare_ai_api_token.strip()
         )
+
+    @property
+    def ai_fallback_models_list(self) -> list[str]:
+        """Configured fallback models: comma-separated, trimmed, empty entries dropped."""
+        return [item for item in (part.strip() for part in self.ai_fallback_models.split(",")) if item]
 
     @property
     def openrouter_provider_preferences(self) -> dict[str, object]:

@@ -403,7 +403,7 @@ class IdxWebsiteSource:
             }
 
         if reported_total is not None and len(collected) < reported_total <= self.max_wide_page_size:
-            probe_size = min(self.max_wide_page_size, max(self.wide_page_size, reported_total))
+            probe_size = self.max_wide_page_size
             probe_page, probe_total = self._fetch_metadata_page(
                 start_at=start_at,
                 end_at=end_at,

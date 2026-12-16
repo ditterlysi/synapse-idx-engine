@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .ai_fallback import GeminiCloudflareFallbackSummarizer
+from .ai_fallback import GeminiCloudflareFallbackSummarizer, OpenRouterFallbackChainSummarizer
 from .cloudflare_summarizer import CLOUDFLARE_PROVIDER
 from .config import Settings
 from .gemini_summarizer import GeminiSummarizer
@@ -62,6 +62,8 @@ def ai_provider_issues(settings: Settings, *, context: str) -> list[str]:
             issues.append(f"OPENROUTER_MODEL is required for {context} when AI_PROVIDER=openrouter")
         if not settings.openrouter_provider.strip():
             issues.append(f"OPENROUTER_PROVIDER is required for {context} when AI_PROVIDER=openrouter")
+        if settings.openrouter_model.strip() in settings.ai_fallback_models_list:
+            issues.append(f"AI_FALLBACK_MODELS must not repeat OPENROUTER_MODEL for {context}")
         return issues
     return ["AI_PROVIDER must be either 'gemini' or 'openrouter'"]
 
@@ -108,7 +110,11 @@ def resolve_ai_provider(settings: Settings) -> AIProviderRuntime:
             provider=provider,
             model=model,
             settings=settings.model_copy(),
-            summarizer_factory=OpenRouterSummarizer,
+            summarizer_factory=(
+                OpenRouterFallbackChainSummarizer
+                if settings.ai_fallback_models_list
+                else OpenRouterSummarizer
+            ),
         )
 
     raise ValueError("AI_PROVIDER must be either 'gemini' or 'openrouter'")

@@ -254,8 +254,12 @@ def _run_collection(
     run_mode: str,
     schedule_enabled: bool,
     rules_only: bool = False,
+    metadata_only: bool | None = None,
     relevance: Callable[[str], dict[str, bool]] | None = None,
 ) -> None:
+    # Tri-state: an explicit --metadata-only/--no-metadata-only wins; otherwise
+    # --rules-only keeps its original lightweight (no downloads) behavior.
+    metadata_only = rules_only if metadata_only is None else metadata_only
     issues = _manual_import_issues(settings, require_ai=not rules_only)
     if issues:
         raise typer.BadParameter("; ".join(issues))
@@ -342,7 +346,7 @@ def _run_collection(
         max_pages=10,
         max_wide_page_size=settings.idx_wide_page_probe_max_size,
         timezone_name=settings.app_timezone,
-        metadata_only=rules_only,
+        metadata_only=metadata_only,
     )
 
     def client_factory(client_settings: Settings) -> SourceStateSynapseClient:
@@ -362,6 +366,7 @@ def _run_collection(
             allow_coverage_commit=False,
             require_external_id_prefix=IDX_WEBSITE_EXTERNAL_ID_PREFIX,
             rules_only=rules_only,
+            metadata_only=metadata_only,
             relevance=relevance,
         ).run_window(start_at=start_at, end_at=end_at)
 
@@ -460,7 +465,12 @@ def collect(
     rules_only: bool = typer.Option(
         False,
         "--rules-only",
-        help="Metadata-only collection: keep the official PDF URL, never download attachments or call AI.",
+        help="Classify disclosures using title rules only; never calls AI. Implies --metadata-only unless --no-metadata-only is given.",
+    ),
+    metadata_only: bool | None = typer.Option(
+        None,
+        "--metadata-only/--no-metadata-only",
+        help="Keep the official PDF URL but never download attachments. Defaults to the --rules-only value.",
     ),
     max_source_requests: int | None = typer.Option(
         None,
@@ -502,6 +512,7 @@ def collect(
         run_mode="MANUAL_BACKFILL",
         schedule_enabled=False,
         rules_only=rules_only,
+        metadata_only=metadata_only,
     )
 
 
@@ -515,7 +526,12 @@ def daily(
     rules_only: bool = typer.Option(
         False,
         "--rules-only",
-        help="Classify disclosures using title rules only, without downloading attachments or calling AI.",
+        help="Classify disclosures using title rules only, without calling AI. Implies --metadata-only unless --no-metadata-only is given.",
+    ),
+    metadata_only: bool | None = typer.Option(
+        None,
+        "--metadata-only/--no-metadata-only",
+        help="Keep the official PDF URL but never download attachments. Defaults to the --rules-only value.",
     ),
     in_portfolio: str = typer.Option(
         "",
@@ -606,5 +622,6 @@ def daily(
         run_mode="DAILY",
         schedule_enabled=True,
         rules_only=rules_only,
+        metadata_only=metadata_only,
         relevance=relevance_lookup if rules_only else None,
     )

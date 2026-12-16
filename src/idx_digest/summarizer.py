@@ -259,9 +259,13 @@ class OpenRouterSummarizer:
             },
             "max_tokens": max_tokens,
             "temperature": 0.1,
+            # AppSheetRouter answers SSE + "data: [DONE]" when the key is absent,
+            # which breaks response.json(); an explicit false forces pure JSON.
+            "stream": False,
             "provider": self.settings.openrouter_provider_preferences,
-            "reasoning": {"enabled": False},
         }
+        if self.settings.openrouter_send_reasoning_disabled:
+            payload["reasoning"] = {"enabled": False}
         context = dict(audit_context or {})
         request_id = uuid.uuid4().hex[:12]
         prompt_version = context.get("prompt_version_override") or self._prompt_version_for_schema(schema_name)
@@ -515,9 +519,13 @@ class OpenRouterSummarizer:
                 detail = f": {exc.response.text[:1000]}"
                 error = f"OpenRouter request failed{detail}"
                 wrapped: Exception = SummaryError(error)
+                # Keep the upstream status so the fallback chain can route on it.
+                wrapped.status_code = exc.response.status_code
             elif isinstance(exc, httpx.HTTPError):
                 error = f"OpenRouter request failed: {exc}"
                 wrapped = SummaryError(error)
+                # Timeouts/connection resets are provider outages, not quality errors.
+                wrapped.retryable_provider_failure = True
             else:
                 error = str(exc)
                 wrapped = exc

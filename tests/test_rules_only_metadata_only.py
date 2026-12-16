@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from idx_digest.durable_checkpoint import SelectiveMemoryCheckpointStore
 from idx_digest.idx_polite_http import PoliteFetchClient
 from idx_digest.sources.idx_website import (
@@ -209,3 +211,119 @@ def test_metadata_only_wide_probe_window_stays_under_ten_requests(tmp_path) -> N
     )
     assert len(result.disclosures) == 200
     assert client.download_calls == []
+
+
+def _invoke_cli(args: list[str], captured: dict[str, dict]) -> tuple[int, str]:
+    """Run a CLI command with every network/AI collaborator patched out.
+
+    Returns (exit_code, output). ``captured`` receives the keyword arguments that
+    reached IdxWebsiteSource ("source") and SourceIngestionRunner ("runner").
+    """
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from typer.testing import CliRunner
+
+    from idx_digest import idx_website_cli
+    from idx_digest.config import Settings
+
+    class _Source:
+        def __init__(self, _client, **kwargs) -> None:
+            captured["source"] = kwargs
+
+        def commit_checkpoint(self) -> None:
+            return None
+
+    class _Runner:
+        def __init__(self, _settings, _source, **kwargs) -> None:
+            captured["runner"] = kwargs
+
+        def run_window(self, *, start_at, end_at):
+            # processing_ok=False keeps both checkpoint backends on their
+            # no-commit branch; this test only cares about constructor wiring.
+            return SimpleNamespace(
+                processing_ok=False, run_id="run-1", source_complete=False, coverage_committed=False
+            )
+
+    class _StateClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def get_source_state(self) -> dict[str, object]:
+            return {"checkpoint": None}
+
+        def commit_source_state(self, **_kwargs) -> None:
+            return None
+
+    settings = Settings(
+        _env_file=None,
+        synapse_daily_enabled=True,
+        synapse_internal_base_url="https://synapse.example",
+        synapse_ingestion_secret="test-secret",
+    )
+    with (
+        patch.object(idx_website_cli, "Settings", return_value=settings),
+        patch.object(idx_website_cli, "_manual_import_issues", return_value=[]),
+        patch.object(idx_website_cli, "_source_state_client", return_value=_StateClient()),
+        patch.object(idx_website_cli, "IdxWebsiteSource", _Source),
+        patch.object(idx_website_cli, "SourceIngestionRunner", _Runner),
+        patch.object(idx_website_cli, "_build_manual_import_report", return_value={"ok": True}),
+    ):
+        result = CliRunner().invoke(idx_website_cli.app, args)
+    return result.exit_code, result.output
+
+
+def _collect_args(tmp_path: Path, *flags: str) -> list[str]:
+    start = datetime(2026, 11, 25, 1, 0, 0, tzinfo=JAKARTA)
+    return [
+        "collect",
+        "--start", start.isoformat(),
+        "--end", (start + timedelta(hours=8)).isoformat(),
+        "--checkpoint", str(tmp_path / "ckpt.json"),
+        "--enable-source", "--confirm-publish", *flags,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], False),
+        (["--metadata-only"], True),
+        (["--rules-only"], True),
+        (["--rules-only", "--no-metadata-only"], False),
+        (["--rules-only", "--metadata-only"], True),
+    ],
+    ids=["default", "metadata-only", "rules-only", "rules-only+no-metadata-only", "rules-only+metadata-only"],
+)
+def test_metadata_only_tri_state_reaches_source_and_runner(tmp_path, flags, expected) -> None:
+    """`--metadata-only` defaults to the value of `--rules-only`.
+
+    `--rules-only` alone keeps the lightweight cron behavior (no downloads, the
+    2026-11-20 fix). `--rules-only --no-metadata-only` downloads attachments with
+    AI still off. `--metadata-only` alone is Jalur B: AI on, no attachments.
+    """
+    captured: dict[str, dict] = {}
+    exit_code, output = _invoke_cli(_collect_args(tmp_path, *flags), captured)
+
+    assert exit_code == 0, output
+    assert captured["source"]["metadata_only"] is expected
+    assert captured["runner"]["metadata_only"] is expected
+    if "--rules-only" in flags:
+        assert captured["runner"]["rules_only"] is True
+        assert captured["runner"]["summarizer_factory"] is None
+
+
+def test_daily_rules_only_forwards_metadata_only_true() -> None:
+    """`daily --confirm-schedule --rules-only` must stay metadata-only (cron shape)."""
+    captured: dict[str, dict] = {}
+    exit_code, output = _invoke_cli(["daily", "--confirm-schedule", "--rules-only"], captured)
+
+    assert exit_code == 0, output
+    assert captured["source"]["metadata_only"] is True
+    assert captured["runner"]["metadata_only"] is True
+    assert captured["runner"]["rules_only"] is True
+    assert captured["runner"]["summarizer_factory"] is None
+    assert captured["runner"]["relevance"] is not None

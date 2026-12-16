@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import pytest
 
 from idx_digest.ai_fallback import (
     GeminiCloudflareFallbackSummarizer,
+    OpenRouterFallbackChainSummarizer,
     RetryableAIProviderError,
 )
 from idx_digest.cloudflare_summarizer import (
@@ -20,6 +22,7 @@ from idx_digest.config import Settings
 from idx_digest.extractors import ExtractionResult
 from idx_digest.source_contract import SourceAttachment, SourceDisclosure, SourceWindowResult
 from idx_digest.source_ingestion import SourceIngestionRunner
+from idx_digest.summarizer import OpenRouterSummarizer
 from idx_digest.summary_schemas import SummaryError
 
 
@@ -447,3 +450,175 @@ def test_source_ingestion_commits_cloudflare_provenance_once_after_fallback(tmp_
     assert request.model == "@cf/zai-org/glm-4.7-flash"
     assert primary_holder["provider"].calls == ["document"]
     assert fallback_holder["provider"].calls == ["document", "announcement"]
+
+
+def _openrouter_settings(tmp_path=None, **overrides) -> Settings:
+    values = dict(
+        _env_file=None,
+        data_dir=(tmp_path / "data") if tmp_path is not None else "./data-test-ai-fallback",
+        ai_provider="openrouter",
+        openrouter_api_key="openrouter-test-key",
+        openrouter_model="primary-model",
+        openrouter_provider="provider-a",
+        ai_fallback_models="fallback-model",
+    )
+    values.update(overrides)
+    return Settings(**values)
+
+
+def _http_error(status_code: int) -> SummaryError:
+    error = SummaryError(f"OpenRouter request failed: HTTP {status_code}")
+    error.status_code = status_code
+    return error
+
+
+def _openrouter_chain(settings, *, primary_error=None, fallback_error=None):
+    holders: dict[str, _StubProvider] = {}
+
+    def primary_factory(runtime_settings, observer=None):
+        provider = _StubProvider(
+            runtime_settings,
+            observer,
+            result={"provider": "primary"},
+            error=primary_error,
+            model=runtime_settings.openrouter_model,
+        )
+        holders["primary"] = provider
+        return provider
+
+    def fallback_factory(runtime_settings, observer=None):
+        provider = _StubProvider(
+            runtime_settings,
+            observer,
+            result={"provider": "fallback"},
+            error=fallback_error,
+            model=runtime_settings.openrouter_model,
+        )
+        holders["fallback"] = provider
+        return provider
+
+    wrapper = OpenRouterFallbackChainSummarizer(
+        settings, primary_factory=primary_factory, fallback_factory=fallback_factory
+    )
+    return wrapper, holders["primary"], holders["fallback"]
+
+
+def test_openrouter_chain_switches_on_retryable_failure_and_sticks(tmp_path) -> None:
+    settings = _openrouter_settings(tmp_path)
+    wrapper, primary, fallback = _openrouter_chain(
+        settings, primary_error=RetryableAIProviderError("upstream unavailable", status_code=503)
+    )
+
+    first = wrapper.summarize_document()
+    second = wrapper.summarize_announcement()
+
+    assert first == {"provider": "fallback"}
+    assert second == {"provider": "fallback"}
+    assert primary.calls == ["document"]
+    assert fallback.calls == ["document", "announcement"]
+    assert fallback.api_model == "fallback-model"
+    assert wrapper.fallback_used is True
+    assert wrapper.fallback_count == 1
+    assert wrapper.effective_provider == "provider-a"
+    assert wrapper.effective_model == "fallback-model"
+    # Provenance for the commit request: model switches, pinned provider does not.
+    assert settings.openrouter_model == "fallback-model"
+    assert settings.openrouter_provider == "provider-a"
+    wrapper.close()
+
+
+def test_openrouter_chain_switches_on_404(tmp_path) -> None:
+    settings = _openrouter_settings(tmp_path)
+    wrapper, primary, fallback = _openrouter_chain(settings, primary_error=_http_error(404))
+
+    assert wrapper.summarize_document() == {"provider": "fallback"}
+    assert primary.calls == ["document"]
+    assert fallback.calls == ["document"]
+    assert settings.openrouter_model == "fallback-model"
+    wrapper.close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _http_error(400),
+        _http_error(401),
+        SummaryError("structured output failed local schema validation"),
+        json.JSONDecodeError("Expecting value", "doc", 0),
+    ],
+    ids=["http-400", "http-401", "schema", "malformed-json"],
+)
+def test_openrouter_chain_does_not_switch_on_400_or_quality_errors(tmp_path, error) -> None:
+    settings = _openrouter_settings(tmp_path)
+    wrapper, primary, fallback = _openrouter_chain(settings, primary_error=error)
+
+    with pytest.raises(type(error)) as exc_info:
+        wrapper.summarize_document()
+
+    assert exc_info.value is error
+    assert primary.calls == ["document"]
+    assert fallback.calls == []
+    assert wrapper.fallback_used is False
+    assert settings.openrouter_model == "primary-model"
+    wrapper.close()
+
+
+def test_openrouter_chain_fallback_failure_propagates_without_ping_pong(tmp_path) -> None:
+    settings = _openrouter_settings(tmp_path)
+    wrapper, primary, fallback = _openrouter_chain(
+        settings,
+        primary_error=RetryableAIProviderError("upstream unavailable", status_code=503),
+        fallback_error=RetryableAIProviderError("fallback rate limited", status_code=429),
+    )
+
+    with pytest.raises(RetryableAIProviderError, match="fallback rate limited"):
+        wrapper.summarize_document()
+
+    assert primary.calls == ["document"]
+    assert fallback.calls == ["document"]
+    wrapper.close()
+
+
+def test_openrouter_chain_switches_real_summarizer_on_http_404(tmp_path) -> None:
+    """HTTP status must survive the OpenRouterSummarizer wrapper and reach the chain."""
+    from unittest.mock import patch
+
+    seen_models: list[str] = []
+    clients: list[httpx.Client] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        seen_models.append(model)
+        if model == "primary-model":
+            return httpx.Response(404, json={"error": {"message": "model not found"}})
+        summary = _announcement_summary(
+            {"ticker": "ANTM", "id2": "abc", "announced_at": "2026-12-15T09:00:00+07:00", "title": "Pengumuman"}
+        )
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(summary)}}]})
+
+    def factory(runtime_settings, observer=None):
+        client = httpx.Client(
+            base_url="https://openrouter.ai/api/v1/", transport=httpx.MockTransport(handler)
+        )
+        clients.append(client)
+        return OpenRouterSummarizer(runtime_settings, client=client, observer=observer)
+
+    settings = _openrouter_settings(tmp_path)
+    wrapper = OpenRouterFallbackChainSummarizer(settings, primary_factory=factory, fallback_factory=factory)
+    try:
+        with patch("idx_digest.summarizer.time.sleep"):
+            result = wrapper.summarize_announcement(
+                announcement={"ticker": "ANTM", "id2": "abc", "announced_at": "2026-12-15T09:00:00+07:00", "title": "Pengumuman"},
+                documents=[],
+            )
+    finally:
+        wrapper.close()
+        for client in clients:
+            client.close()
+
+    assert result["ticker"] == "ANTM"
+    assert seen_models[0] == "primary-model"
+    assert seen_models[-1] == "fallback-model"
+    assert "primary-model" not in seen_models[seen_models.index("fallback-model"):]
+    assert settings.openrouter_model == "fallback-model"
+    assert settings.openrouter_provider == "provider-a"

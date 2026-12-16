@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from idx_digest.ai_fallback import GeminiCloudflareFallbackSummarizer
+from idx_digest.ai_fallback import (
+    GeminiCloudflareFallbackSummarizer,
+    OpenRouterFallbackChainSummarizer,
+)
 from idx_digest.ai_provider import ai_provider_issues, resolve_ai_provider
 from idx_digest.cloudflare_summarizer import CLOUDFLARE_PROVIDER
 from idx_digest.config import Settings
@@ -85,6 +88,53 @@ def test_openrouter_runtime_preserves_pinned_provider() -> None:
     assert runtime.model == "model-a"
     assert runtime.summarizer_factory is OpenRouterSummarizer
     assert runtime.settings is not settings
+
+
+def test_openrouter_runtime_uses_chain_only_with_fallback_model() -> None:
+    settings = Settings(
+        _env_file=None,
+        ai_provider="openrouter",
+        openrouter_api_key="openrouter-test-key",
+        openrouter_model="model-a",
+        openrouter_provider="provider-a",
+    )
+
+    assert resolve_ai_provider(settings).summarizer_factory is OpenRouterSummarizer
+    assert (
+        resolve_ai_provider(settings.model_copy(update={"ai_fallback_models": " , "})).summarizer_factory
+        is OpenRouterSummarizer
+    )
+
+    chained = resolve_ai_provider(settings.model_copy(update={"ai_fallback_models": " model-b, "}))
+
+    assert chained.summarizer_factory is OpenRouterFallbackChainSummarizer
+    assert chained.provider == "provider-a"
+    assert chained.model == "model-a"
+    assert chained.settings.ai_fallback_models_list == ["model-b"]
+
+
+def test_ai_fallback_models_list_splits_trims_and_drops_empty() -> None:
+    assert Settings(_env_file=None, ai_fallback_models=" a-model , ,b-model,, ").ai_fallback_models_list == [
+        "a-model",
+        "b-model",
+    ]
+    assert Settings(_env_file=None).ai_fallback_models_list == []
+
+
+def test_openrouter_preflight_rejects_fallback_repeating_primary() -> None:
+    settings = Settings(
+        _env_file=None,
+        ai_provider="openrouter",
+        openrouter_api_key="openrouter-test-key",
+        openrouter_model="model-a",
+        openrouter_provider="provider-a",
+        ai_fallback_models="model-b, model-a",
+    )
+
+    assert ai_provider_issues(settings, context="test") == [
+        "AI_FALLBACK_MODELS must not repeat OPENROUTER_MODEL for test"
+    ]
+    assert ai_provider_issues(settings.model_copy(update={"ai_fallback_models": "model-b"}), context="test") == []
 
 
 def test_provider_validation_requires_only_selected_provider_key() -> None:

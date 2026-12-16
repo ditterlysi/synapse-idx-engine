@@ -420,3 +420,68 @@ def test_exact_recovery_resolver_reuses_selector_without_download_or_checkpoint(
     assert client.request_count == 1
     assert client.download_calls == []
     assert checkpoint.exists() is False
+
+
+class WideProbeDriftClient:
+    base_url = "https://www.idx.co.id"
+
+    def __init__(self, *, reported_total: int, drift_total: int, base_rows: int) -> None:
+        self.reported_total = reported_total
+        self.drift_total = drift_total
+        self.base_rows = base_rows
+        self.request_count = 0
+        self.downloaded_bytes = 0
+        self.download_calls: list[str] = []
+        self.probe_page_sizes: list[int] = []
+
+    def _row(self, i: int) -> dict:
+        return {
+            "pengumuman": {
+                "Id2": f"2026080710{i:04d}-DRIFT-{i}_id-id",
+                "TglPengumuman": "2026-08-07T10:00:00",
+                "JudulPengumuman": "drift fixture",
+                "Kode_Emiten": "",
+            },
+            "attachments": [],
+        }
+
+    def get_json(self, path, *, params):
+        assert path == "/primary/ListedCompany/GetAnnouncement"
+        self.request_count += 1
+        page_size = int(params["pageSize"])
+        if params["indexFrom"] != 0:
+            return {"ResultCount": self.reported_total, "Replies": []}
+        if page_size <= self.base_rows:
+            return {"ResultCount": self.reported_total, "Replies": [self._row(i) for i in range(page_size)]}
+        self.probe_page_sizes.append(page_size)
+        # Probe time: ResultCount has drifted up and IDX caps the page to the
+        # requested pageSize. Old code pinned pageSize to the stale 311, so it
+        # returned 311 rows against ResultCount 412 and aborted; the full 1000
+        # page returns every available row and passes.
+        count = min(page_size, self.drift_total)
+        return {"ResultCount": self.drift_total, "Replies": [self._row(i) for i in range(count)]}
+
+    def download(self, url, destination):  # pragma: no cover - no issuer rows selected
+        raise AssertionError("no download expected")
+
+
+def test_wide_probe_uses_full_max_page_size_so_resultcount_drift_does_not_abort(tmp_path):
+    client = WideProbeDriftClient(reported_total=311, drift_total=412, base_rows=50)
+    source = IdxWebsiteSource(
+        client,
+        checkpoint_store=FileCheckpointStore(tmp_path / "checkpoint.json"),
+        staging_dir=tmp_path / "cache",
+        page_size=50,
+        wide_page_size=200,
+        max_wide_page_size=1000,
+    )
+
+    result = source.collect_window(
+        start_at=datetime(2026, 8, 7, 0, 0, tzinfo=JAKARTA),
+        end_at=datetime(2026, 8, 7, 23, 59, tzinfo=JAKARTA),
+    )
+
+    assert result.diagnostics["paginationStrategy"] == "wide-page-probe"
+    assert result.diagnostics["widePageProbeSize"] == 1000
+    assert client.probe_page_sizes == [1000]
+    assert result.diagnostics["reportedTotal"] == 412

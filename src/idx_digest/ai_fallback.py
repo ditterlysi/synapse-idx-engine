@@ -13,6 +13,7 @@ from .config import Settings
 from .gemini_summarizer import GeminiRateLimitError, GeminiSummarizer
 from .observability import RunObserver
 from .provider_gate import ProviderLease
+from .summarizer import OpenRouterSummarizer
 from .summary_schemas import SummaryError
 
 _LOGGER = logging.getLogger(__name__)
@@ -303,6 +304,173 @@ class GeminiCloudflareFallbackSummarizer:
     @staticmethod
     def is_valid_company_summary(payload: dict[str, Any] | None) -> bool:
         return GeminiSummarizer.is_valid_company_summary(payload)
+
+    def close(self) -> None:
+        primary_error: Exception | None = None
+        try:
+            self.primary.close()
+        except Exception as exc:  # pragma: no cover - defensive cleanup
+            primary_error = exc
+        try:
+            self.fallback.close()
+        except Exception:
+            if primary_error is None:
+                raise
+        if primary_error is not None:
+            raise primary_error
+
+
+class OpenRouterFallbackChainSummarizer:
+    """Sticky primary + one fallback model on the same pinned OpenRouter provider.
+
+    Only typed provider failures (429/408/5xx, transport) and HTTP 404 move to the
+    fallback model. HTTP 400 and schema/validation failures propagate unchanged:
+    a quality failure is not healed by switching models. Once active, the fallback
+    stays active for the rest of this summarizer instance so a run does not
+    repeatedly hammer a model that is already down.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        observer: RunObserver | None = None,
+        *,
+        primary_factory: SummarizerFactory = OpenRouterSummarizer,
+        fallback_factory: SummarizerFactory = OpenRouterSummarizer,
+    ) -> None:
+        fallback_models = settings.ai_fallback_models_list
+        if not fallback_models:
+            raise ValueError("OpenRouterFallbackChainSummarizer requires AI_FALLBACK_MODELS")
+        # resolve_ai_provider supplies an isolated runtime copy. Updating the
+        # legacy provenance field on that copy is therefore safe and lets the
+        # existing SourceIngestionRunner commit the model that actually produced
+        # the final validated analysis without mutating user settings.
+        self.settings = settings
+        self.observer = observer
+        self.primary_model = settings.openrouter_model
+        self.fallback_model = fallback_models[0]
+        self.primary = primary_factory(settings, observer=observer)
+        self.fallback = fallback_factory(
+            settings.model_copy(update={"openrouter_model": self.fallback_model}),
+            observer=observer,
+        )
+        self._fallback_lock = threading.RLock()
+        self._fallback_active = False
+        self._fallback_count = 0
+        self._fallback_reason: str | None = None
+
+        for attribute in (
+            "document_prompt_version",
+            "public_expose_document_prompt_version",
+            "announcement_prompt_version",
+            "company_prompt_version",
+        ):
+            if hasattr(self.primary, attribute):
+                setattr(self, attribute, getattr(self.primary, attribute))
+
+    @property
+    def fallback_used(self) -> bool:
+        with self._fallback_lock:
+            return self._fallback_active
+
+    @property
+    def fallback_count(self) -> int:
+        with self._fallback_lock:
+            return self._fallback_count
+
+    @property
+    def fallback_reason(self) -> str | None:
+        with self._fallback_lock:
+            return self._fallback_reason
+
+    @property
+    def effective_provider(self) -> str:
+        return self.settings.openrouter_provider
+
+    @property
+    def effective_model(self) -> str:
+        return self.fallback_model if self.fallback_used else self.primary_model
+
+    @property
+    def provider_metrics(self) -> dict[str, Any]:
+        return {
+            "fallback_used": self.fallback_used,
+            "fallback_count": self.fallback_count,
+            "fallback_reason": self.fallback_reason,
+            "primary": getattr(self.primary, "provider_metrics", {}),
+            "fallback": getattr(self.fallback, "provider_metrics", {}),
+        }
+
+    def _activate_fallback(self, error: BaseException) -> None:
+        with self._fallback_lock:
+            if self._fallback_active:
+                return
+            self._fallback_active = True
+            self._fallback_count += 1
+            self._fallback_reason = f"{type(error).__name__}: {error}"
+            # Switch the legacy provenance field together with the sticky state.
+            # The pinned provider never changes: both models share one host.
+            self.settings.openrouter_model = self.fallback_model
+
+        _LOGGER.warning(
+            "AI model fallback activated: %s/%s -> %s/%s (%s: %s)",
+            self.settings.openrouter_provider,
+            self.primary_model,
+            self.settings.openrouter_provider,
+            self.fallback_model,
+            type(error).__name__,
+            str(error)[:500],
+        )
+        if self.observer:
+            self.observer.event(
+                "llm",
+                "AI model fallback activated",
+                level="WARNING",
+                always=True,
+                provider=self.settings.openrouter_provider,
+                primary_model=self.primary_model,
+                fallback_model=self.fallback_model,
+                error_type=type(error).__name__,
+                error=str(error)[:500],
+            )
+
+    def _call(self, method_name: str, /, *args: Any, **kwargs: Any) -> Any:
+        with self._fallback_lock:
+            use_fallback = self._fallback_active
+        if use_fallback:
+            return getattr(self.fallback, method_name)(*args, **kwargs)
+
+        try:
+            return getattr(self.primary, method_name)(*args, **kwargs)
+        except Exception as exc:
+            if not is_retryable_provider_failure(exc) and getattr(exc, "status_code", None) != 404:
+                raise
+            self._activate_fallback(exc)
+            return getattr(self.fallback, method_name)(*args, **kwargs)
+
+    def summarize_document(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._call("summarize_document", *args, **kwargs)
+
+    def summarize_announcement(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._call("summarize_announcement", *args, **kwargs)
+
+    def summarize_routine_announcement(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._call("summarize_routine_announcement", *args, **kwargs)
+
+    def summarize_company_window(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self._call("summarize_company_window", *args, **kwargs)
+
+    @staticmethod
+    def is_valid_document_summary(payload: dict[str, Any] | None) -> bool:
+        return OpenRouterSummarizer.is_valid_document_summary(payload)
+
+    @staticmethod
+    def is_valid_announcement_summary(payload: dict[str, Any] | None) -> bool:
+        return OpenRouterSummarizer.is_valid_announcement_summary(payload)
+
+    @staticmethod
+    def is_valid_company_summary(payload: dict[str, Any] | None) -> bool:
+        return OpenRouterSummarizer.is_valid_company_summary(payload)
 
     def close(self) -> None:
         primary_error: Exception | None = None
