@@ -32,9 +32,11 @@ class SelectiveMemoryCheckpointStore(MemoryCheckpointStore):
     extraction and AI analysis. On a partially failed run the source therefore
     knows more staged IDs than are safe to checkpoint. This store receives a
     live set populated by the Synapse client only for disclosures already READY
-    or whose analysis commit succeeded. If any newly staged source ID is not in
-    that set, the time watermark stays at the previous durable value so the
-    unresolved disclosure remains discoverable on the next run.
+    or whose analysis commit succeeded. Only those IDs are added to ``seen_ids``,
+    so any unresolved disclosure is rediscovered on the next run. The time
+    watermark still advances to the newest observed announcement: with ids held
+    out of ``seen_ids`` the unresolved ones stay discoverable regardless, and the
+    overlap window re-covers them.
     """
 
     eligible_external_ids: set[str] = field(default_factory=set)
@@ -51,8 +53,12 @@ class SelectiveMemoryCheckpointStore(MemoryCheckpointStore):
         }
         completed_new_ids = [item for item in new_raw_ids if item in eligible_raw_ids]
         merged_seen = list(dict.fromkeys([*initial_ids, *completed_new_ids]))
-        all_new_completed = all(item in eligible_raw_ids for item in new_raw_ids)
+        # Advance the watermark even when some new ids are unresolved: the
+        # unresolved ids are held out of ``seen_ids`` so the next run rediscovers
+        # them, and the incremental overlap window re-covers their time range.
         latest_announced_at = (
-            checkpoint.latest_announced_at if all_new_completed else self.initial.latest_announced_at
+            checkpoint.latest_announced_at
+            if checkpoint.latest_announced_at is not None
+            else self.initial.latest_announced_at
         )
         self.saved = IdxWebsiteCheckpoint(tuple(merged_seen[-1000:]), latest_announced_at)
