@@ -27,7 +27,7 @@ FINANCIAL_FIGURE_SCHEMA: dict[str, Any] = {
 
 DATE_EVENT_SCHEMA: dict[str, Any] = {
     "type": "object",
-    "properties": {"date": {"type": "string"}, "event": {"type": "string"}},
+    "properties": {"date": NULLABLE_STRING, "event": NULLABLE_STRING},
     "required": ["date", "event"],
     "additionalProperties": False,
 }
