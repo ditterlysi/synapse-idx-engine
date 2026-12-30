@@ -30,6 +30,39 @@ def test_malformed_json_retry_changes_prompt_and_increases_budget(monkeypatch):
     assert "RETRY JSON" in calls[1][0]
 
 
+def test_schema_error_retry_prompt_hints_error_without_budget_bump(monkeypatch):
+    from idx_digest.summary_schemas import SummaryError
+
+    summarizer = OpenRouterSummarizer.__new__(OpenRouterSummarizer)
+    summarizer.observer = None
+    calls = []
+
+    def fake_once(prompt, **kwargs):
+        calls.append((prompt, kwargs["max_tokens"]))
+        if len(calls) == 1:
+            raise SummaryError(
+                "Structured output $.analytical_scenarios[2] has unexpected keys: confidence_note"
+            )
+        return {"ok": True}
+
+    summarizer._completion_once = fake_once
+    monkeypatch.setattr("idx_digest.summarizer.time.sleep", lambda _: None)
+    monkeypatch.setattr("idx_digest.summarizer.random.uniform", lambda a, b: 0)
+
+    result = summarizer._json_completion(
+        "ORIGINAL",
+        schema_name="test",
+        schema={"type": "object"},
+        max_tokens=5000,
+    )
+    assert result == {"ok": True}
+    assert calls[0] == ("ORIGINAL", 5000)
+    assert calls[1][1] == 5000
+    assert "has unexpected keys: confidence_note" in calls[1][0]
+    assert "tanpa kunci tambahan" in calls[1][0]
+    assert "RETRY JSON" not in calls[1][0]
+
+
 def test_document_chunk_override():
     summarizer = OpenRouterSummarizer.__new__(OpenRouterSummarizer)
     class Settings:

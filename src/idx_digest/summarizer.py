@@ -635,6 +635,12 @@ class OpenRouterSummarizer:
                         "dan maksimal 6 item pada daftar lain. Jangan memotong string di tengah. "
                         "Gunakan daftar kosong/null daripada memanjangkan respons."
                     )
+                else:
+                    retry_prompt = user_prompt + (
+                        "\n\nRETRY SCHEMA: Respons sebelumnya melanggar schema: "
+                        f"{str(exc)[:400]}. Kembalikan objek yang sama persis dengan schema, "
+                        "tanpa kunci tambahan, dan jangan mengubah isi fakta."
+                    )
                 delay = min(2 ** (attempt - 1), 20) + random.uniform(0, 1)
                 if self.observer:
                     context = dict(audit_context or {})

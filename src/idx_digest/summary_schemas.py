@@ -271,6 +271,12 @@ def _matches_type(value: Any, expected: str) -> bool:
 
 
 def validate_against_schema(value: Any, schema: dict[str, Any], path: str = "$") -> None:
+    """Validate `value` against `schema`, normalizing it in place.
+
+    When a schema sets `additionalProperties: false`, unknown keys of dict
+    values are dropped instead of rejected. Required keys, types, enums, and
+    array items remain strictly validated.
+    """
     expected = schema.get("type")
     if isinstance(expected, list):
         if not any(_matches_type(value, candidate) for candidate in expected):
@@ -298,9 +304,8 @@ def validate_against_schema(value: Any, schema: dict[str, Any], path: str = "$")
             raise SummaryError(f"Structured output {path} is missing keys: {', '.join(missing)}")
         properties = schema.get("properties") or {}
         if schema.get("additionalProperties") is False:
-            unexpected = [key for key in value if key not in properties]
-            if unexpected:
-                raise SummaryError(f"Structured output {path} has unexpected keys: {', '.join(unexpected)}")
+            for key in [key for key in value if key not in properties]:
+                del value[key]
         for key, child_schema in properties.items():
             if key in value:
                 validate_against_schema(value[key], child_schema, f"{path}.{key}")
